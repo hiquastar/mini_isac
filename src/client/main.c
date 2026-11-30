@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,9 +15,11 @@
 #include "log.h"
 #include "protocol.h"
 #include "version.h"
+#include "voice.h"
 
 #define TICK_SECONDS  0.2   /* PING rate: 5 per second keeps RSSI fresh */
 #define REJOIN_PAUSE  2.0   /* at most one new HELLO per 2 seconds */
+#define REGISTER_EVERY 1.0  /* send our UDP address to the server this often */
 #define LINE_LEN      ISAC_PAYLOAD_LEN
 
 typedef struct {
@@ -27,6 +30,7 @@ typedef struct {
 
 typedef struct {
     chat_t chat;
+    voice_t voice;
     bool running;
     char line[LINE_LEN];   /* typed text that has no newline yet */
     size_t line_len;
@@ -176,6 +180,11 @@ static void find_mac(const char *iface, char *mac, size_t len)
     log_info("WiFi interface %s, MAC %s", iface, mac);
 }
 
+static void on_sigpipe(int sig)
+{
+    (void)sig;
+}
+
 static void show_message(const msg_t *m)
 {
     switch (m->type) {
@@ -202,10 +211,19 @@ static void handle_line(client_app_t *app, char *line)
     if (line[0] == '\0')
         return;
 
-    if (strcmp(line, "/quit") == 0)
+    if (strcmp(line, "/quit") == 0) {
         app->running = false;
-    else
+    } else if (strcmp(line, "/talk") == 0) {
+        if (voice_mic_on(&app->voice)) {
+            voice_stop(&app->voice);
+            printf("* mic off\n");
+        } else if (voice_start(&app->voice) == 0) {
+            printf("* mic on, type /talk again to stop (use headphones)\n");
+        }
+        fflush(stdout);
+    } else {
         chat_send(&app->chat, MSG_CHAT, line);
+    }
 }
 
 /* Read what is waiting on stdin and handle every complete line. We use
@@ -264,30 +282,56 @@ int main(int argc, char **argv)
     memset(&app, 0, sizeof app);
     app.running = true;
 
+    /* If play dies, writing to its pipe raises SIGPIPE, which would kill
+     * us. An empty handler turns it into a normal write error. Not SIG_IGN:
+     * that would be passed on to rec and play, and then rec would not stop
+     * when we close its pipe. A handler is reset in child processes. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sigpipe;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPIPE, &sa, NULL);
+
     if (chat_connect(&app.chat, opt.server, opt.name, mac) != 0)
         return 1;
+    if (voice_init(&app.voice, opt.server, ISAC_VOICE_PORT) != 0) {
+        chat_close(&app.chat);
+        return 1;
+    }
     app.last_hello = time_now();
-    log_info("connected to %s as %s. Type a message, or /quit", opt.server, opt.name);
-
-    zmq_pollitem_t items[2];
-    memset(items, 0, sizeof items);
-    items[0].fd = STDIN_FILENO;
-    items[0].events = ZMQ_POLLIN;
-    items[1].socket = chat_socket(&app.chat);
-    items[1].events = ZMQ_POLLIN;
+    log_info("connected to %s as %s. Type a message, /talk or /quit", opt.server, opt.name);
 
     double next_ping = time_now();
+    double next_register = time_now() + REGISTER_EVERY;
 
     while (app.running && !zsys_interrupted) {
+        /* stdin, chat socket and UDP socket always; the mic pipe only
+         * while the mic is on. */
+        zmq_pollitem_t items[4];
+        memset(items, 0, sizeof items);
+        items[0].fd = STDIN_FILENO;
+        items[0].events = ZMQ_POLLIN;
+        items[1].socket = chat_socket(&app.chat);
+        items[1].events = ZMQ_POLLIN;
+        items[2].fd = app.voice.fd;
+        items[2].events = ZMQ_POLLIN;
+        items[3].fd = voice_mic_fd(&app.voice);
+        items[3].events = ZMQ_POLLIN;
+        int count = voice_mic_on(&app.voice) ? 4 : 3;
+
         double wait = next_ping - time_now();
         long wait_ms = wait > 0 ? (long)(wait * 1000) : 0;
 
-        if (zmq_poll(items, 2, wait_ms) < 0)
+        if (zmq_poll(items, count, wait_ms) < 0)
             continue;
         if (items[0].revents & ZMQ_POLLIN)
             on_stdin(&app);
         if (items[1].revents & ZMQ_POLLIN)
             on_chat(&app);
+        if (items[2].revents & ZMQ_POLLIN)
+            voice_on_udp_packet(&app.voice);
+        if (count == 4 && (items[3].revents & ZMQ_POLLIN))
+            voice_on_mic_data(&app.voice);
 
         /* PING is the heartbeat, and it keeps WiFi traffic flowing so the
          * server gets fresh RSSI values. */
@@ -296,8 +340,15 @@ int main(int argc, char **argv)
             chat_send(&app.chat, MSG_PING, NULL);
             next_ping = now + TICK_SECONDS;
         }
+        /* Remind the server of our UDP address, in case it restarted or
+         * got our first packet before our HELLO. */
+        if (now >= next_register) {
+            voice_register(&app.voice);
+            next_register = now + REGISTER_EVERY;
+        }
     }
 
+    voice_close(&app.voice);
     chat_close(&app.chat);
     return 0;
 }

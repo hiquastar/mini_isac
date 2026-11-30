@@ -10,6 +10,7 @@
 #include "protocol.h"
 #include "state.h"
 #include "version.h"
+#include "voice_relay.h"
 
 #define TICK_SECONDS     0.2
 #define CLIENT_TIMEOUT   3.0   /* no PING for this long means the client left */
@@ -18,6 +19,7 @@
 typedef struct {
     net_t net;
     state_t state;
+    voice_relay_t voice;
 } server_t;
 
 static void usage(void)
@@ -161,14 +163,21 @@ int main(int argc, char **argv)
     state_init(&srv.state);
     if (net_init(&srv.net, ISAC_CHAT_PORT) != 0)
         return 1;
+    if (voice_relay_init(&srv.voice, ISAC_VOICE_PORT) != 0) {
+        net_close(&srv.net);
+        return 1;
+    }
 
     print_version("isac_server");
-    log_info("chat on TCP port %d", ISAC_CHAT_PORT);
+    log_info("chat on TCP port %d, voice on UDP port %d", ISAC_CHAT_PORT, ISAC_VOICE_PORT);
 
-    zmq_pollitem_t items[1];
+    /* One poll over the ZeroMQ socket and the plain UDP socket. */
+    zmq_pollitem_t items[2];
     memset(items, 0, sizeof items);
     items[0].socket = net_socket(&srv.net);
     items[0].events = ZMQ_POLLIN;
+    items[1].fd = srv.voice.fd;
+    items[1].events = ZMQ_POLLIN;
 
     double next_tick = time_now() + TICK_SECONDS;
 
@@ -177,7 +186,7 @@ int main(int argc, char **argv)
         double wait = next_tick - time_now();
         long wait_ms = wait > 0 ? (long)(wait * 1000) : 0;
 
-        if (zmq_poll(items, 1, wait_ms) < 0)
+        if (zmq_poll(items, 2, wait_ms) < 0)
             continue;   /* interrupted by a signal, loop checks the flag */
 
         double now = time_now();
@@ -188,6 +197,8 @@ int main(int argc, char **argv)
                     handle_message(&srv, &in, now);
             }
         }
+        if (items[1].revents & ZMQ_POLLIN)
+            voice_relay_handle(&srv.voice, &srv.state);
         if (now >= next_tick) {
             on_tick(&srv, now);
             next_tick = now + TICK_SECONDS;
@@ -196,6 +207,7 @@ int main(int argc, char **argv)
 
     log_info("shutting down");
     broadcast_system(&srv, NULL, "Server is shutting down");
+    voice_relay_close(&srv.voice);
     net_close(&srv.net);
     return 0;
 }
