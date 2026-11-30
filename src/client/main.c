@@ -15,8 +15,9 @@
 #include "protocol.h"
 #include "version.h"
 
-#define TICK_SECONDS 0.2
-#define LINE_LEN     ISAC_PAYLOAD_LEN
+#define TICK_SECONDS  0.2   /* PING rate: 5 per second keeps RSSI fresh */
+#define REJOIN_PAUSE  2.0   /* at most one new HELLO per 2 seconds */
+#define LINE_LEN      ISAC_PAYLOAD_LEN
 
 typedef struct {
     const char *server;
@@ -29,6 +30,7 @@ typedef struct {
     bool running;
     char line[LINE_LEN];   /* typed text that has no newline yet */
     size_t line_len;
+    double last_hello;
 } client_app_t;
 
 static void usage(void)
@@ -232,8 +234,19 @@ static void on_chat(client_app_t *app)
 {
     while (chat_has_message(&app->chat)) {
         msg_t m;
-        if (chat_recv(&app->chat, &m) == 0)
-            show_message(&m);
+        if (chat_recv(&app->chat, &m) != 0)
+            continue;
+
+        if (m.type == MSG_SYSTEM && strcmp(m.payload, ISAC_REJOIN) == 0) {
+            /* The server forgot us (timeout or restart). Say hello again. */
+            double now = time_now();
+            if (now - app->last_hello >= REJOIN_PAUSE) {
+                app->last_hello = now;
+                chat_hello(&app->chat);
+            }
+            continue;
+        }
+        show_message(&m);
     }
 }
 
@@ -253,6 +266,7 @@ int main(int argc, char **argv)
 
     if (chat_connect(&app.chat, opt.server, opt.name, mac) != 0)
         return 1;
+    app.last_hello = time_now();
     log_info("connected to %s as %s. Type a message, or /quit", opt.server, opt.name);
 
     zmq_pollitem_t items[2];
@@ -262,13 +276,26 @@ int main(int argc, char **argv)
     items[1].socket = chat_socket(&app.chat);
     items[1].events = ZMQ_POLLIN;
 
+    double next_ping = time_now();
+
     while (app.running && !zsys_interrupted) {
-        if (zmq_poll(items, 2, (long)(TICK_SECONDS * 1000)) < 0)
+        double wait = next_ping - time_now();
+        long wait_ms = wait > 0 ? (long)(wait * 1000) : 0;
+
+        if (zmq_poll(items, 2, wait_ms) < 0)
             continue;
         if (items[0].revents & ZMQ_POLLIN)
             on_stdin(&app);
         if (items[1].revents & ZMQ_POLLIN)
             on_chat(&app);
+
+        /* PING is the heartbeat, and it keeps WiFi traffic flowing so the
+         * server gets fresh RSSI values. */
+        double now = time_now();
+        if (now >= next_ping) {
+            chat_send(&app.chat, MSG_PING, NULL);
+            next_ping = now + TICK_SECONDS;
+        }
     }
 
     chat_close(&app.chat);

@@ -83,3 +83,12 @@ int net_send_to(net_t *n, const unsigned char *identity, size_t identity_len,
     zmsg_addstr(zm, buf);
     return zmsg_send(&zm, n->router);
 }
+
+void net_broadcast(net_t *n, const state_t *s, const msg_t *m, const client_t *except)
+{
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        const client_t *c = &s->clients[i];
+        if (c->in_use && c != except)
+            net_send_to(n, c->identity, c->identity_len, m);
+    }
+}

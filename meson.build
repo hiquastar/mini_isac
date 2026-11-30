@@ -1,5 +1,5 @@
 project('mini_isac', 'c',
-  version : '0.2.0',
+  version : '0.3.0',
   default_options : ['c_std=c17', 'warning_level=2'])
 
 # Pass the project version into the code so both programs can print it.
@@ -16,6 +16,8 @@ add_project_arguments('-D_DEFAULT_SOURCE', language : 'c')
 czmq_dep = [
   dependency('libczmq', include_type : 'system'),
   dependency('libzmq', include_type : 'system'),
+  # sqrt() for the RSSI standard deviation.
+  meson.get_compiler('c').find_library('m', required : false),
 ]
 
 inc = include_directories('src/common', 'src/server', 'src/client')
@@ -28,6 +30,7 @@ common_src = files(
 server_src = files(
   'src/server/main.c',
   'src/server/net.c',
+  'src/server/state.c',
 )
 
 client_src = files(

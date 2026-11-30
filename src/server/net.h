@@ -9,9 +9,7 @@
 #include <czmq.h>
 
 #include "protocol.h"
-
-#define NET_IDENTITY_LEN 256
-#define NET_IP_LEN       64
+#include "state.h"
 
 typedef struct {
     zsock_t *router;
@@ -19,9 +17,9 @@ typedef struct {
 
 /* One received message plus where it came from. */
 typedef struct {
-    unsigned char identity[NET_IDENTITY_LEN];
+    unsigned char identity[IDENTITY_LEN];
     size_t identity_len;
-    char ip[NET_IP_LEN];   /* sender IP, used to match its UDP voice packets */
+    char ip[IP_LEN];   /* sender IP, used to match its UDP voice packets */
     msg_t msg;
 } net_in_t;
 
@@ -40,5 +38,8 @@ int net_recv(net_t *n, net_in_t *in);
 
 int net_send_to(net_t *n, const unsigned char *identity, size_t identity_len,
                 const msg_t *m);
+
+/* Send m to every joined client except one (except may be NULL). */
+void net_broadcast(net_t *n, const state_t *s, const msg_t *m, const client_t *except);
 
 #endif
