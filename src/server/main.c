@@ -2,12 +2,16 @@
  * One event loop, no threads. zmq_poll() waits on the ROUTER socket, and
  * every 200 ms a timer tick does the periodic work. */
 
+#include <ctype.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "log.h"
 #include "net.h"
 #include "protocol.h"
+#include "sensing.h"
 #include "state.h"
 #include "version.h"
 #include "voice_relay.h"
@@ -15,27 +19,75 @@
 #define TICK_SECONDS     0.2
 #define CLIENT_TIMEOUT   3.0   /* no PING for this long means the client left */
 #define SERVER_NAME      "server"
+#define RSSI_CSV         "logs/rssi.csv"
+
+typedef struct {
+    const char *iface;       /* NULL means no motion sensing */
+    double threshold;
+} options_t;
 
 typedef struct {
     net_t net;
     state_t state;
     voice_relay_t voice;
+    sensing_t sensing;
+    bool sensing_on;
 } server_t;
 
 static void usage(void)
 {
-    printf("usage: isac_server [--version]\n");
+    printf("usage: isac_server [--iface IFACE] [--threshold DB] [--version]\n"
+           "  --iface      WiFi interface of the hotspot, turns on motion sensing\n"
+           "  --threshold  RSSI std in dB that counts as motion (default 3.0)\n");
 }
 
-static int parse_args(int argc, char **argv)
+/* The interface name goes into a shell command, so allow only safe
+ * characters. */
+static bool iface_name_ok(const char *s)
 {
+    if (s == NULL || *s == '\0' || strlen(s) > 15)
+        return false;
+    for (; *s; s++) {
+        if (!isalnum((unsigned char)*s) && *s != '_' && *s != '-' && *s != '.')
+            return false;
+    }
+    return true;
+}
+
+/* Returns 0 to run, 1 to exit with success, -1 on bad arguments. */
+static int parse_args(int argc, char **argv, options_t *opt)
+{
+    opt->iface = NULL;
+    opt->threshold = 3.0;
+
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--version") == 0) {
+        const char *arg = argv[i];
+        const char *next = i + 1 < argc ? argv[i + 1] : NULL;
+
+        if (strcmp(arg, "--version") == 0) {
             print_version("isac_server");
             return 1;
+        } else if (strcmp(arg, "--help") == 0) {
+            usage();
+            return 1;
+        } else if (strcmp(arg, "--iface") == 0 && next) {
+            opt->iface = next;
+            i++;
+        } else if (strcmp(arg, "--threshold") == 0 && next) {
+            opt->threshold = atof(next);
+            i++;
+        } else {
+            usage();
+            return -1;
         }
-        usage();
-        return strcmp(argv[i], "--help") == 0 ? 1 : -1;
+    }
+    if (opt->iface != NULL && !iface_name_ok(opt->iface)) {
+        fprintf(stderr, "bad interface name: %s\n", opt->iface);
+        return -1;
+    }
+    if (opt->threshold <= 0.0) {
+        fprintf(stderr, "threshold must be above 0\n");
+        return -1;
     }
     return 0;
 }
@@ -150,11 +202,23 @@ static void on_client_left(const client_t *c, void *ctx)
 static void on_tick(server_t *srv, double now)
 {
     state_prune_dead(&srv->state, now, CLIENT_TIMEOUT, on_client_left, srv);
+
+    if (!srv->sensing_on)
+        return;
+    int readings = rssi_read_all(&srv->sensing, &srv->state);
+    if (readings <= 0 && state_count(&srv->state) > 0 && !srv->sensing.warned) {
+        srv->sensing.warned = true;
+        log_warn("no RSSI readings from 'iw dev %s station dump'. Is the hotspot on %s, "
+                 "and do the client MACs match? Some systems need sudo for iw.",
+                 srv->sensing.iface, srv->sensing.iface);
+    }
+    motion_update(&srv->sensing, &srv->state, &srv->net, now);
 }
 
 int main(int argc, char **argv)
 {
-    int rc = parse_args(argc, argv);
+    options_t opt;
+    int rc = parse_args(argc, argv, &opt);
     if (rc != 0)
         return rc > 0 ? 0 : 1;
 
@@ -170,6 +234,15 @@ int main(int argc, char **argv)
 
     print_version("isac_server");
     log_info("chat on TCP port %d, voice on UDP port %d", ISAC_CHAT_PORT, ISAC_VOICE_PORT);
+
+    if (opt.iface != NULL) {
+        sensing_init(&srv.sensing, opt.iface, opt.threshold, RSSI_CSV);
+        srv.sensing_on = true;
+        log_info("motion sensing on %s, threshold %.1f dB, log %s",
+                 opt.iface, opt.threshold, RSSI_CSV);
+    } else {
+        log_info("motion sensing off (start with --iface to turn it on)");
+    }
 
     /* One poll over the ZeroMQ socket and the plain UDP socket. */
     zmq_pollitem_t items[2];
@@ -207,6 +280,8 @@ int main(int argc, char **argv)
 
     log_info("shutting down");
     broadcast_system(&srv, NULL, "Server is shutting down");
+    if (srv.sensing_on)
+        sensing_close(&srv.sensing);
     voice_relay_close(&srv.voice);
     net_close(&srv.net);
     return 0;

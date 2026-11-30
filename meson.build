@@ -1,5 +1,5 @@
 project('mini_isac', 'c',
-  version : '0.4.0',
+  version : '0.5.0',
   default_options : ['c_std=c17', 'warning_level=2'])
 
 # Pass the project version into the code so both programs can print it.
@@ -32,6 +32,7 @@ server_src = files(
   'src/server/net.c',
   'src/server/state.c',
   'src/server/voice_relay.c',
+  'src/server/sensing.c',
 )
 
 client_src = files(
