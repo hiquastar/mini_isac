@@ -1,6 +1,6 @@
-# isac_chat
+# mini_isac
 
-A small demo of ISAC (Integrated Sensing and Communication) in C.
+A small home build of ISAC (Integrated Sensing and Communication) in C.
 The same WiFi link carries the chat and voice, and also senses motion.
 
 - Text chat between clients over TCP, through ZeroMQ (CZMQ, ROUTER/DEALER, port 5555).
