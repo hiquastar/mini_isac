@@ -1,0 +1,3 @@
+# Keep LF line endings, so the shell scripts still run on Linux and macOS
+# after being edited on Windows.
+* text=auto eol=lf
