@@ -1,10 +1,276 @@
 /* isac_client: text chat and voice over the same WiFi link.
- * Milestone 1 only prints the version. The event loop comes later. */
+ * One event loop, no threads. zmq_poll() waits on stdin and the DEALER
+ * socket together. */
 
+#include <ctype.h>
+#include <dirent.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "chat.h"
+#include "log.h"
+#include "protocol.h"
 #include "version.h"
 
-int main(void)
+#define TICK_SECONDS 0.2
+#define LINE_LEN     ISAC_PAYLOAD_LEN
+
+typedef struct {
+    const char *server;
+    const char *name;
+    const char *iface;
+} options_t;
+
+typedef struct {
+    chat_t chat;
+    bool running;
+    char line[LINE_LEN];   /* typed text that has no newline yet */
+    size_t line_len;
+} client_app_t;
+
+static void usage(void)
 {
-    print_version("isac_client");
+    printf("usage: isac_client --name NAME [--server IP] [--iface IFACE] [--version]\n"
+           "  --name    your name in the chat\n"
+           "  --server  server address (default 127.0.0.1)\n"
+           "  --iface   WiFi interface, used to read your MAC address\n");
+}
+
+/* Returns 0 to run, 1 to exit with success, -1 on bad arguments. */
+static int parse_args(int argc, char **argv, options_t *opt)
+{
+    opt->server = "127.0.0.1";
+    opt->name = NULL;
+    opt->iface = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        const char *next = i + 1 < argc ? argv[i + 1] : NULL;
+
+        if (strcmp(arg, "--version") == 0) {
+            print_version("isac_client");
+            return 1;
+        } else if (strcmp(arg, "--help") == 0) {
+            usage();
+            return 1;
+        } else if (strcmp(arg, "--server") == 0 && next) {
+            opt->server = next;
+            i++;
+        } else if (strcmp(arg, "--name") == 0 && next) {
+            opt->name = next;
+            i++;
+        } else if (strcmp(arg, "--iface") == 0 && next) {
+            opt->iface = next;
+            i++;
+        } else {
+            usage();
+            return -1;
+        }
+    }
+    if (opt->name == NULL || opt->name[0] == '\0') {
+        usage();
+        return -1;
+    }
+    return 0;
+}
+
+/* Interface names go into a shell command on macOS, so allow only safe
+ * characters. */
+static bool iface_name_ok(const char *s)
+{
+    if (s == NULL || *s == '\0' || strlen(s) > 15)
+        return false;
+    for (; *s; s++) {
+        if (!isalnum((unsigned char)*s) && *s != '_' && *s != '-' && *s != '.')
+            return false;
+    }
+    return true;
+}
+
+#ifdef __APPLE__
+static const char *default_iface(void)
+{
+    return "en0";   /* WiFi on most Macs */
+}
+
+/* macOS: the "ether" line of ifconfig holds the MAC. */
+static bool read_mac(const char *iface, char *mac, size_t len)
+{
+    char cmd[64];
+    char line[256];
+    bool found = false;
+
+    snprintf(cmd, sizeof cmd, "ifconfig %s 2>/dev/null", iface);
+    FILE *p = popen(cmd, "r");
+    if (p == NULL)
+        return false;
+    while (!found && fgets(line, sizeof line, p)) {
+        char value[32];
+        if (sscanf(line, " ether %31s", value) == 1) {
+            snprintf(mac, len, "%s", value);
+            found = true;
+        }
+    }
+    pclose(p);
+    return found;
+}
+#else
+/* Linux: the first interface with a "wireless" folder is the WiFi card. */
+static const char *default_iface(void)
+{
+    static char name[64];
+    DIR *dir = opendir("/sys/class/net");
+    struct dirent *e;
+
+    if (dir == NULL)
+        return NULL;
+    while ((e = readdir(dir)) != NULL) {
+        char path[320];
+        struct stat st;
+        snprintf(path, sizeof path, "/sys/class/net/%s/wireless", e->d_name);
+        if (e->d_name[0] != '.' && stat(path, &st) == 0) {
+            snprintf(name, sizeof name, "%.63s", e->d_name);
+            closedir(dir);
+            return name;
+        }
+    }
+    closedir(dir);
+    return NULL;
+}
+
+static bool read_mac(const char *iface, char *mac, size_t len)
+{
+    char path[128];
+    char value[32];
+
+    snprintf(path, sizeof path, "/sys/class/net/%s/address", iface);
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL)
+        return false;
+    bool ok = fscanf(fp, "%31s", value) == 1;
+    fclose(fp);
+    if (ok)
+        snprintf(mac, len, "%s", value);
+    return ok;
+}
+#endif
+
+/* The server matches RSSI readings to clients by MAC, so it must be the
+ * address this machine really uses on the WiFi network. */
+static void find_mac(const char *iface, char *mac, size_t len)
+{
+    snprintf(mac, len, "00:00:00:00:00:00");
+    if (iface == NULL)
+        iface = default_iface();
+    if (!iface_name_ok(iface) || !read_mac(iface, mac, len)) {
+        log_warn("no WiFi MAC found, motion sensing will not see this client");
+        return;
+    }
+    for (char *p = mac; *p; p++)
+        *p = (char)tolower((unsigned char)*p);
+    log_info("WiFi interface %s, MAC %s", iface, mac);
+}
+
+static void show_message(const msg_t *m)
+{
+    switch (m->type) {
+    case MSG_CHAT:
+        printf("[%s] %s\n", m->sender, m->payload);
+        break;
+    case MSG_ALERT:
+        printf("!! %s\n", m->payload);
+        break;
+    case MSG_SYSTEM:
+        printf("* %s\n", m->payload);
+        break;
+    default:
+        break;
+    }
+    fflush(stdout);
+}
+
+static void handle_line(client_app_t *app, char *line)
+{
+    size_t n = strlen(line);
+    if (n > 0 && line[n - 1] == '\r')
+        line[n - 1] = '\0';
+    if (line[0] == '\0')
+        return;
+
+    if (strcmp(line, "/quit") == 0)
+        app->running = false;
+    else
+        chat_send(&app->chat, MSG_CHAT, line);
+}
+
+/* Read what is waiting on stdin and handle every complete line. We use
+ * read() and our own buffer, because stdio buffering would hide lines
+ * from zmq_poll(). */
+static void on_stdin(client_app_t *app)
+{
+    char buf[256];
+    ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+    if (n <= 0) {
+        app->running = false;   /* Ctrl+D or closed input */
+        return;
+    }
+    for (ssize_t i = 0; i < n; i++) {
+        if (buf[i] == '\n') {
+            app->line[app->line_len] = '\0';
+            handle_line(app, app->line);
+            app->line_len = 0;
+        } else if (app->line_len < sizeof app->line - 1) {
+            app->line[app->line_len++] = buf[i];
+        }
+    }
+}
+
+static void on_chat(client_app_t *app)
+{
+    while (chat_has_message(&app->chat)) {
+        msg_t m;
+        if (chat_recv(&app->chat, &m) == 0)
+            show_message(&m);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    options_t opt;
+    int rc = parse_args(argc, argv, &opt);
+    if (rc != 0)
+        return rc > 0 ? 0 : 1;
+
+    char mac[CHAT_MAC_LEN];
+    find_mac(opt.iface, mac, sizeof mac);
+
+    client_app_t app;
+    memset(&app, 0, sizeof app);
+    app.running = true;
+
+    if (chat_connect(&app.chat, opt.server, opt.name, mac) != 0)
+        return 1;
+    log_info("connected to %s as %s. Type a message, or /quit", opt.server, opt.name);
+
+    zmq_pollitem_t items[2];
+    memset(items, 0, sizeof items);
+    items[0].fd = STDIN_FILENO;
+    items[0].events = ZMQ_POLLIN;
+    items[1].socket = chat_socket(&app.chat);
+    items[1].events = ZMQ_POLLIN;
+
+    while (app.running && !zsys_interrupted) {
+        if (zmq_poll(items, 2, (long)(TICK_SECONDS * 1000)) < 0)
+            continue;
+        if (items[0].revents & ZMQ_POLLIN)
+            on_stdin(&app);
+        if (items[1].revents & ZMQ_POLLIN)
+            on_chat(&app);
+    }
+
+    chat_close(&app.chat);
     return 0;
 }

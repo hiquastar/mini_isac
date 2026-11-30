@@ -1,22 +1,44 @@
 project('mini_isac', 'c',
-  version : '0.1.0',
+  version : '0.2.0',
   default_options : ['c_std=c17', 'warning_level=2'])
 
 # Pass the project version into the code so both programs can print it.
 add_project_arguments('-DISAC_VERSION="@0@"'.format(meson.project_version()),
   language : 'c')
 
-# CZMQ pulls in libzmq too. Found through pkg-config on Ubuntu and macOS.
-czmq_dep = dependency('libczmq')
+# Plain C17 hides POSIX functions such as popen() and localtime_r() on
+# Linux. This turns them back on. macOS shows them anyway.
+add_project_arguments('-D_DEFAULT_SOURCE', language : 'c')
 
-common_inc = include_directories('src/common')
+# CZMQ for sockets, libzmq because we also call zmq_poll() and
+# zmq_version() directly. Found through pkg-config on Ubuntu and macOS.
+# 'system' keeps warnings from the library headers out of our build.
+czmq_dep = [
+  dependency('libczmq', include_type : 'system'),
+  dependency('libzmq', include_type : 'system'),
+]
 
-executable('isac_server',
+inc = include_directories('src/common', 'src/server', 'src/client')
+
+common_src = files(
+  'src/common/protocol.c',
+  'src/common/log.c',
+)
+
+server_src = files(
   'src/server/main.c',
-  include_directories : common_inc,
+  'src/server/net.c',
+)
+
+client_src = files(
+  'src/client/main.c',
+  'src/client/chat.c',
+)
+
+executable('isac_server', common_src + server_src,
+  include_directories : inc,
   dependencies : czmq_dep)
 
-executable('isac_client',
-  'src/client/main.c',
-  include_directories : common_inc,
+executable('isac_client', common_src + client_src,
+  include_directories : inc,
   dependencies : czmq_dep)
