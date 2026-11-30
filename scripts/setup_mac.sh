@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install everything isac_chat needs on macOS. Needs Homebrew.
+# Install everything mini_isac needs on macOS. Needs Homebrew.
 set -euo pipefail
 
 if ! command -v brew >/dev/null 2>&1; then

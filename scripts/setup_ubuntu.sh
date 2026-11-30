@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install everything isac_chat needs on Ubuntu (server laptop or WSL client).
+# Install everything mini_isac needs on Ubuntu (server laptop or WSL client).
 set -euo pipefail
 
 sudo apt-get update
