@@ -1,5 +1,5 @@
 project('mini_isac', 'c',
-  version : '0.5.0',
+  version : '0.6.0',
   default_options : ['c_std=c17', 'warning_level=2'])
 
 # Pass the project version into the code so both programs can print it.
